@@ -32,6 +32,11 @@
     },
 
     "button": "Create",
+    "availability": {
+      "next": "Next: Select your availability",
+      "sublabel": "Select the times you are available. Participants will only be able to choose from these times.",
+      "back": "Back"
+    },
     "errors": {
       "no_dates": "There aren't any dates selected",
       "same_times": "The start and end times can't be the same",
