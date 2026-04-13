@@ -6,8 +6,10 @@ import { useRouter } from 'next/navigation'
 import { range } from '@giraugh/tools'
 import { Temporal } from '@js-temporal/polyfill'
 
+import AvailabilityEditor from '/src/components/AvailabilityEditor/AvailabilityEditor'
 import Button from '/src/components/Button/Button'
 import CalendarField from '/src/components/CalendarField/CalendarField'
+import Content from '/src/components/Content/Content'
 import { default as ErrorAlert } from '/src/components/Error/Error'
 import SelectField from '/src/components/SelectField/SelectField'
 import TextField from '/src/components/TextField/TextField'
@@ -16,6 +18,7 @@ import { createEvent, EventResponse } from '/src/config/api'
 import { useTranslation } from '/src/i18n/client'
 import timezones from '/src/res/timezones.json'
 import useRecentsStore from '/src/stores/recentsStore'
+import { calculateTable, expandTimes } from '/src/utils'
 
 import EventInfo from './components/EventInfo/EventInfo'
 import styles from './CreateForm.module.scss'
@@ -38,8 +41,30 @@ const defaultValues: Fields = {
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
 }
 
+const computeTimes = (values: Fields): string[] => {
+  const { dates, time, timezone } = values
+  const isSpecificDates = dates[0].length !== 1
+
+  return dates.flatMap(dateStr => {
+    const date = isSpecificDates
+      ? Temporal.PlainDate.from(dateStr)
+      : Temporal.Now.plainDateISO().add({ days: Number(dateStr) - Temporal.Now.plainDateISO().dayOfWeek })
+
+    const hours = time.start > time.end ? [...range(0, time.end - 1), ...range(time.start, 23)] : range(time.start, time.end - 1)
+
+    return hours.map(hour => {
+      const dateTime = date.toZonedDateTime({ timeZone: timezone, plainTime: Temporal.PlainTime.from({ hour }) }).withTimeZone('UTC')
+      if (isSpecificDates) {
+        return `${dateTime.hour.toString().padStart(2, '0')}${dateTime.minute.toString().padStart(2, '0')}-${dateTime.day.toString().padStart(2, '0')}${dateTime.month.toString().padStart(2, '0')}${dateTime.year.toString().padStart(4, '0')}`
+      } else {
+        return `${dateTime.hour.toString().padStart(2, '0')}${dateTime.minute.toString().padStart(2, '0')}-${String(dateTime.dayOfWeek === 7 ? 0 : dateTime.dayOfWeek)}`
+      }
+    })
+  })
+}
+
 const CreateForm = ({ noRedirect }: { noRedirect?: boolean }) => {
-  const { t } = useTranslation('home')
+  const { t, i18n } = useTranslation('home')
   const { push } = useRouter()
 
   const addRecent = useRecentsStore(state => state.addRecent)
@@ -54,53 +79,57 @@ const CreateForm = ({ noRedirect }: { noRedirect?: boolean }) => {
   const [createdEvent, setCreatedEvent] = useState<EventResponse>()
   const [error, setError] = useState<React.ReactNode>()
 
-  const onSubmit: SubmitHandler<Fields> = async values => {
+  // Step 2: creator availability selection
+  const [step, setStep] = useState<1 | 2>(1)
+  const [pendingValues, setPendingValues] = useState<Fields>()
+  const [allTimes, setAllTimes] = useState<string[]>([])
+  const [creatorAvailability, setCreatorAvailability] = useState<string[]>([])
+  const [table, setTable] = useState<ReturnType<typeof calculateTable>>()
+
+  const onSubmit: SubmitHandler<Fields> = values => {
+    setError(undefined)
+
+    const { name, dates, time } = values
+
+    if (dates.length === 0) {
+      return setError(t('form.errors.no_dates'))
+    }
+    if (time.start === time.end) {
+      return setError(t('form.errors.same_times'))
+    }
+
+    const times = computeTimes(values)
+
+    if (times.length === 0) {
+      return setError(t('form.errors.no_time'))
+    }
+
+    // Move to step 2: let creator select their specific availability
+    const expanded = expandTimes(times)
+    setPendingValues(values)
+    setAllTimes(expanded)
+    setCreatorAvailability(expanded)
+    setTable(calculateTable({ times: expanded, locale: i18n.language, timeFormat: '12h', timezone: values.timezone }))
+    setStep(2)
+  }
+
+  const onCreate = async () => {
+    if (!pendingValues) return
     setIsLoading(true)
     setError(undefined)
 
-    const { name, dates, time, timezone } = values
-
     try {
-      if (dates.length === 0) {
-        return setError(t('form.errors.no_dates'))
-      }
-      if (time.start === time.end) {
-        return setError(t('form.errors.same_times'))
-      }
-
-      // If format is `YYYY-MM-DD` or `d`
-      const isSpecificDates = dates[0].length !== 1
-
-      const times = dates.flatMap(dateStr => {
-        const date = isSpecificDates
-          ? Temporal.PlainDate.from(dateStr)
-          : Temporal.Now.plainDateISO().add({ days: Number(dateStr) - Temporal.Now.plainDateISO().dayOfWeek })
-
-        const hours = time.start > time.end ? [...range(0, time.end - 1), ...range(time.start, 23)] : range(time.start, time.end - 1)
-
-        return hours.map(hour => {
-          const dateTime = date.toZonedDateTime({ timeZone: timezone, plainTime: Temporal.PlainTime.from({ hour }) }).withTimeZone('UTC')
-          if (isSpecificDates) {
-            // Format as `HHmm-DDMMYYYY`
-            return `${dateTime.hour.toString().padStart(2, '0')}${dateTime.minute.toString().padStart(2, '0')}-${dateTime.day.toString().padStart(2, '0')}${dateTime.month.toString().padStart(2, '0')}${dateTime.year.toString().padStart(4, '0')}`
-          } else {
-            // Format as `HHmm-d`
-            return `${dateTime.hour.toString().padStart(2, '0')}${dateTime.minute.toString().padStart(2, '0')}-${String(dateTime.dayOfWeek === 7 ? 0 : dateTime.dayOfWeek)}`
-          }
-        })
-      })
-
-      if (times.length === 0) {
+      if (creatorAvailability.length === 0) {
         return setError(t('form.errors.no_time'))
       }
 
-      const newEvent = await createEvent({ name, times, timezone }).catch(e => {
+      const { name, timezone } = pendingValues
+      const newEvent = await createEvent({ name, times: creatorAvailability, timezone }).catch(e => {
         console.error(e)
         throw new Error('Failed to create event')
       })
 
       if (noRedirect) {
-        // Show event link
         setCreatedEvent(newEvent)
         addRecent({
           id: newEvent.id,
@@ -108,7 +137,6 @@ const CreateForm = ({ noRedirect }: { noRedirect?: boolean }) => {
           created_at: newEvent.created_at,
         })
       } else {
-        // Navigate to the new event
         push(`/${newEvent.id}`)
       }
     } catch (e) {
@@ -119,7 +147,33 @@ const CreateForm = ({ noRedirect }: { noRedirect?: boolean }) => {
     }
   }
 
-  return createdEvent ? <EventInfo event={createdEvent} /> : <form
+  if (createdEvent) return <EventInfo event={createdEvent} />
+
+  if (step === 2 && pendingValues) return <>
+    <Content>
+      <p>{t('form.availability.sublabel')}</p>
+    </Content>
+    <AvailabilityEditor
+      times={allTimes}
+      timezone={pendingValues.timezone}
+      value={creatorAvailability}
+      onChange={setCreatorAvailability}
+      table={table}
+    />
+    <ErrorAlert onClose={() => setError(undefined)}>{error}</ErrorAlert>
+    <div className={styles.buttonWrapper}>
+      <Button type="button" onClick={() => setStep(1)}>{t('form.availability.back')}</Button>
+      <Button
+        type="button"
+        isLoading={isLoading}
+        disabled={isLoading}
+        style={noRedirect ? { width: '100%' } : undefined}
+        onClick={onCreate}
+      >{t('form.button')}</Button>
+    </div>
+  </>
+
+  return <form
     style={{ marginBlockEnd: noRedirect ? 30 : 60 }}
     onSubmit={handleSubmit(onSubmit)}
     id="create"
@@ -161,7 +215,7 @@ const CreateForm = ({ noRedirect }: { noRedirect?: boolean }) => {
         isLoading={isLoading}
         disabled={isLoading}
         style={noRedirect ? { width: '100%' } : undefined}
-      >{t('form.button')}</Button>
+      >{t('form.availability.next')}</Button>
     </div>
   </form>
 }
